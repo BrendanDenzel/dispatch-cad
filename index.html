@@ -266,7 +266,6 @@ audio{display:none;}
   <div class="sb-viz" id="sb-viz"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
   <span class="sb-onair" id="sb-onair">ON AIR</span>
   <button class="sb-btn" id="sb-btn" onclick="toggleAudio()">▶ Monitor</button>
-  <audio id="scanner-audio"><source src="https://live-cad-stream.onrender.com/police.m3u8" type="audio/mpeg"></audio>
 </div>
 
 <div class="stats">
@@ -324,6 +323,7 @@ audio{display:none;}
   </div>
 </div>
 
+<script src="radio-player.js"></script>
 <script>
 const API = 'https://policecad.duckdns.org/incidents';
 
@@ -490,22 +490,8 @@ function updateClock() {
 }
 setInterval(updateClock, 1000); updateClock();
 
-// ── Scanner audio toggle ───────────────────────────────────────────────────
-function toggleAudio() {
-  const a = document.getElementById('scanner-audio');
-  const btn = document.getElementById('sb-btn');
-  const viz = document.getElementById('sb-viz');
-  const oa  = document.getElementById('sb-onair');
-  if (a.paused) {
-    a.play().catch(()=>{});
-    btn.textContent='■ Stop'; btn.classList.add('on');
-    viz.classList.add('active'); oa.classList.add('active');
-  } else {
-    a.pause();
-    btn.textContent='▶ Monitor'; btn.classList.remove('on');
-    viz.classList.remove('active'); oa.classList.remove('active');
-  }
-}
+// ── Scanner audio (player is in radio-player.js) ───────────────────────────
+const RADIO_URL = 'wss://policecad.duckdns.org/radio/listen';
 
 // ── Mobile tabs ────────────────────────────────────────────────────────────
 function mobTab(tab) {
