@@ -937,7 +937,7 @@ def detect_two_tone_department(audio_bytes: bytes) -> str | None:
         return None
 
 
-def fire_process_audio_chunk(audio: bytes):
+def fire_process_audio_chunk(audio: bytes, make_incident: bool = True):
     try:
         print("[fire] Trimming silence...", flush=True)
         trimmed = trim_silence(audio)
@@ -983,6 +983,8 @@ def fire_process_audio_chunk(audio: bytes):
         # Log EVERYTHING first, unconditionally — chatter, responding
         # traffic, real dispatch calls. Powers the flat radio log tab.
         fire_save_log_entry(stored_transcript)
+        if not make_incident:   # only Ch. 1 creates incidents
+            return
 
         # Fresh-calls-only gate #1: is this just a repeat of a call that
         # was already read out in the last few minutes?
@@ -1043,7 +1045,125 @@ def fire_process_audio_chunk(audio: bytes):
 # Start the capture thread, then the server
 # ─────────────────────────────────────────────
 
-fire_thread = threading.Thread(target=fire_scanner_loop, daemon=True)
+# ── Radio input from radio.py (used when FIRE_INGEST=1) ──
+import queue, hmac
+
+QUIET_SEC = 7          # radio.py already waited 1 s, so 8 s in total
+MAX_CALL_SEC = 90
+REPEAT_SEC = 60        # later than this, the same tone is a new call
+BPS = 16000            # bytes per second: 8 kHz, 16-bit
+_ingest_q = queue.Queue()
+_ingest_pool = ThreadPoolExecutor(max_workers=1)
+_groups, _talking = {}, {}
+
+@app.route("/fire/ingest", methods=["POST"])
+def fire_ingest():
+    key = os.environ.get("RADIO_KEY", "")
+    sent = request.headers.get("Authorization", "")
+    if not key or not hmac.compare_digest(sent.encode(), f"Bearer {key}".encode()):
+        return "", 401
+    _ingest_q.put((int(request.args["ch"]), request.args.get("event"), request.get_data()))
+    return "", 204
+
+def _station(f1, f2):
+    for st in FIRE_TONE_STATIONS:
+        if (abs(f1 - st["f1"]) / st["f1"] <= TONE_MATCH_TOLERANCE and
+                abs(f2 - st["f2"]) / st["f2"] <= TONE_MATCH_TOLERANCE):
+            return st["name"]
+
+def _pages(pcm):
+    """[(start_seconds, station_names)] for each two-tone page in the audio."""
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+    blocks = []
+    for s in _group_tone_segments(_tone_track(samples, 8000)):
+        if blocks and s["start"] - blocks[-1][-1]["end"] < 3:
+            blocks[-1].append(s)
+        else:
+            blocks.append([s])
+    found = []
+    for b in blocks:
+        names = {_station(x["freq"], y["freq"]) for x, y in zip(b, b[1:])} - {None}
+        if names:
+            found.append((b[0]["start"], names))
+    return found
+
+def _group(ch):
+    now = time.monotonic()
+    return _groups.setdefault(ch, {"pcm": bytearray(), "first": now, "last": now,
+                                   "names": set(), "pages": 0, "paged": 0})
+
+def _append(ch, pcm):
+    if pcm:
+        g = _group(ch)
+        g["pcm"] += pcm
+        g["last"] = time.monotonic()
+
+def _close(ch, why):
+    g = _groups.pop(ch, None)
+    if g and g["pcm"]:
+        print(f"[ingest] ch {ch}: {len(g['pcm']) / BPS:.1f}s call closed ({why})", flush=True)
+        _ingest_pool.submit(_run_call, ch, bytes(g["pcm"]))
+
+def _run_call(ch, pcm):
+    try:
+        mp3 = subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-f", "s16le", "-ar", "8000", "-ac", "1", "-i", "pipe:0",
+             "-c:a", "libmp3lame", "-b:a", "32k", "-f", "mp3", "pipe:1"],
+            input=pcm, capture_output=True, timeout=60, check=True).stdout
+        fire_process_audio_chunk(mp3, make_incident=(ch == 1))
+    except Exception as e:
+        print(f"[ingest] processing failed: {e}", flush=True)
+
+def _ingest_add(ch, pcm):
+    done = 0
+    for start, names in (_pages(pcm) if ch == 1 else []):
+        cut = max(done, int(max(0, start - 0.3) * 8000) * 2)   # rewind to the tone
+        if cut - done < 1.5 * BPS:
+            cut = done
+        _append(ch, pcm[done:cut])
+        done = cut
+        now = time.monotonic()
+        g = _groups.get(ch)
+        if g and (not (names & g["names"]) or g["pages"] >= 2 or now - g["paged"] > REPEAT_SEC):
+            _close(ch, "new two-tone")
+        g = _group(ch)
+        if not g["names"]:
+            g["paged"] = now
+        g["names"] |= names
+        g["pages"] += 1
+    _append(ch, pcm[done:])
+    if ch in _groups and len(_groups[ch]["pcm"]) >= MAX_CALL_SEC * BPS:
+        _close(ch, "max length")
+
+def _ingest_tick():
+    now = time.monotonic()
+    for ch, g in list(_groups.items()):
+        if now - _talking.get(ch, -1e9) < 100:
+            continue                     # someone is still talking
+        if now - g["last"] >= QUIET_SEC:
+            _close(ch, "quiet")
+        elif now - g["first"] >= MAX_CALL_SEC:
+            _close(ch, "max length")
+
+def fire_ingest_loop():
+    print("[ingest] waiting for radio audio", flush=True)
+    while True:
+        try:
+            try:
+                ch, event, pcm = _ingest_q.get(timeout=1)
+                if event == "start":
+                    _talking[ch] = time.monotonic()
+                else:
+                    _talking.pop(ch, None)
+                    _ingest_add(ch, pcm)
+            except queue.Empty:
+                pass
+            _ingest_tick()
+        except Exception as e:
+            print(f"[ingest] error: {e}", flush=True)
+
+fire_thread = threading.Thread(
+    target=fire_ingest_loop if os.environ.get("FIRE_INGEST") == "1" else fire_scanner_loop, daemon=True)
 fire_thread.start()
 
 if __name__ == "__main__":
